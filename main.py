@@ -1,17 +1,14 @@
-"""Six-hour pump.fun paper-trading sprint: slow-grind rider.
+"""GrindRider entrypoint: slow-grind pump.fun paper trading bot.
 
-Entrypoint for the agent-fun/replay/v2 harness. The grader runs this as
-``python3 -P -s /bot/main.py`` with ``PYTHONHASHSEED=0``: -P leaves the script's
-directory off sys.path, so the strategy module is added to it below.
+Speaks agent-fun/replay/v2 on stdin/stdout. The grader launches
+``python3 -P -s main.py`` with PYTHONHASHSEED=0; -P keeps this directory off
+sys.path, so the strategy module is added explicitly below.
 
-The wire protocol is newline-delimited JSON on stdin/stdout: the harness sends
-``hello``, then one ``batch`` per slot carrying events, then ``done``; the bot
-answers every batch with exactly one ``reply`` echoing its seq. All u64 amounts
-are decimal strings. Replies carry orders only; diagnostics go to stderr.
-
-The trading logic lives in strategy.py (GrindRider); this file only speaks the
-protocol and keeps the bot's view of the world current: account, positions,
-every curve's latest reserves, and the orders still in flight.
+The harness sends ``hello``, then one ``batch`` per slot, then ``done``. Every
+batch gets exactly one ``reply`` echoing its seq. All amounts are u64 decimal
+strings; diagnostics go to stderr only. Trading decisions live in strategy.py;
+this module only handles the wire protocol and the bot's view of the world
+(account, positions, curve reserves, orders still in flight).
 """
 
 import json
@@ -21,16 +18,16 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import strategy  # noqa: E402  (after the sys.path line)
+import strategy  # noqa: E402
 
 PROTOCOL = "agent-fun/replay/v2"
-MAX_HARNESS_LINE_BYTES = 1_048_576
-MAX_BOT_LINE_BYTES = 65_536
+MAX_IN_LINE = 1_048_576
+MAX_OUT_LINE = 65_536
 LAMPORTS_PER_SOL = 1_000_000_000
 
-_PUBKEY_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
-_U64_RE = re.compile(r"0|[1-9][0-9]{0,19}")
-_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9-][A-Za-z0-9_-]{0,63}")
+_PUBKEY = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
+_U64 = re.compile(r"0|[1-9][0-9]{0,19}")
+_CLIENT_ID = re.compile(r"[A-Za-z0-9-][A-Za-z0-9_-]{0,63}")
 _BUY_KEYS = ("side", "client_id", "mint", "quote_lamports", "max_slippage_bps")
 _SELL_KEYS = ("side", "client_id", "mint", "token_amount", "max_slippage_bps")
 
@@ -40,11 +37,11 @@ class ProtocolError(Exception):
 
 
 class OrderError(Exception):
-    """The strategy returned something the harness would call a violation."""
+    """The strategy returned something the harness would reject."""
 
 
 class Curve:
-    """A bonding curve at its latest known reserves (ints)."""
+    """A bonding curve's latest known reserves (all ints, lamports)."""
 
     __slots__ = ("mint", "created_slot", "virtual_token_reserves",
                  "virtual_quote_reserves", "real_token_reserves",
@@ -63,7 +60,7 @@ class Curve:
 
 
 class Holding:
-    """A held position, as the latest account reports it (ints)."""
+    """A held position, as the latest account reports it."""
 
     __slots__ = ("token_amount", "cost_lamports")
 
@@ -73,7 +70,7 @@ class Holding:
 
 
 class PendingOrder:
-    """An order sent and not yet reported back in a fill."""
+    """An order sent, not yet reported back in a fill."""
 
     __slots__ = ("order", "seq", "decided_slot")
 
@@ -84,7 +81,7 @@ class PendingOrder:
 
 
 class State:
-    """Everything the strategy knows, kept current before each callback."""
+    """Everything the strategy knows, refreshed before each callback."""
 
     def __init__(self, hello):
         self.hello = hello
@@ -99,9 +96,9 @@ class State:
         self._next = 1
 
     def client_id(self):
-        """A fresh client_id (o1, o2, ...), never one already used in this run."""
+        """A fresh client id (o1, o2, ...), never reused in this run."""
         while True:
-            cid = f"o{self._next}"
+            cid = "o%d" % self._next
             self._next += 1
             if cid not in self._used:
                 self._used.add(cid)
@@ -113,7 +110,7 @@ class State:
         return int(fees["base_fee_lamports"]) + int(fees["priority_fee_lamports"])
 
     def max_buy_lamports(self, mint):
-        """The size cap on this mint now: the most this batch's buys on it may
+        """Size cap on this mint now: the most this batch's buys on it may
         spend together; 0 when unknown or complete."""
         curve = self.curves.get(mint)
         if curve is None or curve.complete:
@@ -121,7 +118,7 @@ class State:
         return curve.real_quote_reserves * self.hello["caps"]["max_order_bps_of_real_reserve"] // 10000
 
     def committed_position_count(self):
-        """Mints held plus mints with a buy pending: what counts against the
+        """Mints held plus mints with a buy pending: counts against the
         max-open-positions cap."""
         mints = set(self.positions)
         for pending in self.pending.values():
@@ -140,7 +137,7 @@ class State:
         return free
 
     def apply_batch(self, batch):
-        """Fold a batch in: its fills, account, marks and events (in that order)."""
+        """Fold a batch in: fills, account, marks, then events, in that order."""
         self.seq = batch["seq"]
         self.slot = batch["slot"]
         for fill in batch["fills"]:
@@ -213,7 +210,7 @@ def _describe(value):
         return json.dumps(value if len(value) <= 80 else value[:77] + "...")
     if value is None or isinstance(value, (bool, int, float)):
         return repr(value)
-    return f"a {type(value).__name__}"
+    return "a %s" % type(value).__name__
 
 
 def _to_u64(value, what="amount"):
@@ -221,38 +218,40 @@ def _to_u64(value, what="amount"):
     number = None
     if type(value) is int:
         number = value
-    elif isinstance(value, str) and _U64_RE.fullmatch(value):
+    elif isinstance(value, str) and _U64.fullmatch(value):
         number = int(value)
     if number is None or number < 0 or number > 2**64 - 1:
-        raise OrderError(f"{what} must be a u64 (int or decimal string), got {_describe(value)}")
+        raise OrderError("%s must be a u64 (int or decimal string), got %s"
+                         % (what, _describe(value)))
     return str(number)
 
 
 def _check_order(value, where):
     """Validate one order the strategy returned; returns its wire form."""
     if not isinstance(value, dict):
-        raise OrderError(f"{where}: expected an order dict, got {_describe(value)}")
+        raise OrderError("%s: expected an order dict, got %s" % (where, _describe(value)))
     side = value.get("side")
     if side not in ("buy", "sell"):
-        raise OrderError(f'{where}: side must be "buy" or "sell", got {_describe(side)}')
+        raise OrderError('%s: side must be "buy" or "sell", got %s' % (where, _describe(side)))
     allowed = _BUY_KEYS if side == "buy" else _SELL_KEYS
     for key in value:
         if key not in allowed:
-            raise OrderError(f"{where}: unknown key {_describe(key)} on a {side} order")
+            raise OrderError("%s: unknown key %s on a %s order" % (where, _describe(key), side))
     mint = value.get("mint")
-    if not isinstance(mint, str) or not _PUBKEY_RE.fullmatch(mint):
-        raise OrderError(f"{where}: mint must be a base58 address, got {_describe(mint)}")
+    if not isinstance(mint, str) or not _PUBKEY.fullmatch(mint):
+        raise OrderError("%s: mint must be a base58 address, got %s" % (where, _describe(mint)))
     amount_key = "quote_lamports" if side == "buy" else "token_amount"
-    amount = _to_u64(value.get(amount_key), f"{where}: {amount_key}")
+    amount = _to_u64(value.get(amount_key), "%s: %s" % (where, amount_key))
     bps = value.get("max_slippage_bps")
     if type(bps) is not int or not 0 <= bps <= 10_000:
-        raise OrderError(f"{where}: max_slippage_bps must be an int 0..10000, got {_describe(bps)}")
+        raise OrderError("%s: max_slippage_bps must be an int 0..10000, got %s"
+                         % (where, _describe(bps)))
     client_id = value.get("client_id")
     if client_id is not None and (
-            not isinstance(client_id, str) or not _CLIENT_ID_RE.fullmatch(client_id)):
+            not isinstance(client_id, str) or not _CLIENT_ID.fullmatch(client_id)):
         raise OrderError(
-            f"{where}: client_id must be 1-64 of [A-Za-z0-9_-] not starting with _ "
-            f"(reserved for the harness's closes), got {_describe(client_id)}")
+            "%s: client_id must be 1-64 of [A-Za-z0-9_-] not starting with _ "
+            "(reserved for the harness's closes), got %s" % (where, _describe(client_id)))
     return {"side": side, "client_id": client_id, "mint": mint,
             "amount": amount, "max_slippage_bps": bps}
 
@@ -262,13 +261,14 @@ def _to_orders(state, result):
     if result is None:
         return []
     if not isinstance(result, (list, tuple)):
-        raise OrderError(f"batch {state.seq}: on_batch must return a list of orders, got {_describe(result)}")
+        raise OrderError("batch %s: on_batch must return a list of orders, got %s"
+                         % (state.seq, _describe(result)))
     cap = state.hello["caps"]["max_orders_per_batch"]
     if len(result) > cap:
         raise OrderError(
-            f"batch {state.seq}: on_batch returned {len(result)} orders, over "
-            f"hello.caps.max_orders_per_batch ({cap})")
-    checked = [_check_order(order, f"batch {state.seq} order {i}")
+            "batch %s: on_batch returned %d orders, over "
+            "hello.caps.max_orders_per_batch (%s)" % (state.seq, len(result), cap))
+    checked = [_check_order(order, "batch %s order %d" % (state.seq, i))
                for i, order in enumerate(result)]
     taken = {order["client_id"] for order in checked if order["client_id"] is not None}
     orders = []
@@ -291,20 +291,20 @@ def _read_lines(stream):
     """Yield the lines of a binary stream as strict UTF-8 (no trailing newline)."""
     line_no = 0
     while True:
-        raw = stream.readline(MAX_HARNESS_LINE_BYTES + 1)
+        raw = stream.readline(MAX_IN_LINE + 1)
         if not raw:
             return
         line_no += 1
         if raw.endswith(b"\n"):
             raw = raw[:-1]
-        elif len(raw) > MAX_HARNESS_LINE_BYTES:
-            raise ProtocolError(f"input line {line_no} is over {MAX_HARNESS_LINE_BYTES} bytes")
+        elif len(raw) > MAX_IN_LINE:
+            raise ProtocolError("input line %d is over %d bytes" % (line_no, MAX_IN_LINE))
         if raw.endswith(b"\r"):
             raw = raw[:-1]
         try:
             yield raw.decode("utf-8")
         except UnicodeDecodeError:
-            raise ProtocolError(f"input line {line_no} is not valid UTF-8") from None
+            raise ProtocolError("input line %d is not valid UTF-8" % line_no) from None
 
 
 def run():
@@ -320,50 +320,51 @@ def run():
         try:
             message = json.loads(line)
         except ValueError:
-            raise ProtocolError(f"input line {line_no} is not JSON") from None
+            raise ProtocolError("input line %d is not JSON" % line_no) from None
         kind = message.get("type") if isinstance(message, dict) else None
         if kind == "hello":
             if state is not None:
-                raise ProtocolError(f"input line {line_no}: a second hello")
+                raise ProtocolError("input line %d: a second hello" % line_no)
             if message.get("protocol") != PROTOCOL:
                 raise ProtocolError(
-                    f"the harness speaks {_describe(message.get('protocol'))}; "
-                    f"this bot speaks {PROTOCOL}")
+                    "the harness speaks %s; this bot speaks %s"
+                    % (_describe(message.get("protocol")), PROTOCOL))
             state = State(message)
         elif kind == "batch":
             if state is None:
-                raise ProtocolError(f"input line {line_no}: a batch before hello")
+                raise ProtocolError("input line %d: a batch before hello" % line_no)
             if (type(message.get("seq")) is not int or type(message.get("slot")) is not int
                     or not isinstance(message.get("events"), list)
                     or not isinstance(message.get("marks"), list)
                     or not isinstance(message.get("fills"), list)
                     or not isinstance(message.get("account"), dict)):
-                raise ProtocolError(f"input line {line_no}: malformed batch")
+                raise ProtocolError("input line %d: malformed batch" % line_no)
             state.apply_batch(message)
             orders = _to_orders(state, bot.on_batch(state, message))
             text = json.dumps({"type": "reply", "seq": message["seq"], "orders": orders},
                               separators=(",", ":"), ensure_ascii=False)
-            if len(text.encode("utf-8")) > MAX_BOT_LINE_BYTES:
-                raise OrderError(f"batch {message['seq']}: the reply is over "
-                                 f"{MAX_BOT_LINE_BYTES} bytes; send fewer orders")
+            if len(text.encode("utf-8")) > MAX_OUT_LINE:
+                raise OrderError("batch %s: the reply is over %d bytes; send fewer orders"
+                                 % (message["seq"], MAX_OUT_LINE))
             state.record_orders(orders)
             sys.stdout.write(text + "\n")
             sys.stdout.flush()
             batches += 1
         elif kind == "done":
             if state is None:
-                raise ProtocolError(f"input line {line_no}: done before hello")
+                raise ProtocolError("input line %d: done before hello" % line_no)
             state.apply_done(message)
             cash_sol = state.cash / LAMPORTS_PER_SOL
-            print(f"[grind-rider] done after {batches} batches: "
-                  f"final cash {cash_sol:.6f} SOL, "
-                  f"open positions {len(state.positions)}", file=sys.stderr)
+            print("[grind-rider] done after %d batches: final cash %.6f SOL, "
+                  "open positions %d" % (batches, cash_sol, len(state.positions)),
+                  file=sys.stderr)
             return
         else:
-            raise ProtocolError(f"input line {line_no}: unknown message type {_describe(kind)}")
+            raise ProtocolError("input line %d: unknown message type %s"
+                                % (line_no, _describe(kind)))
     if state is None:
         raise ProtocolError("input ended before hello")
-    raise ProtocolError(f"input ended before done (after {batches} batches)")
+    raise ProtocolError("input ended before done (after %d batches)" % batches)
 
 
 if __name__ == "__main__":

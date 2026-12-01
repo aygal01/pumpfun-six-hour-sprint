@@ -1,41 +1,43 @@
-"""Slow-grind rider for the pump.fun bonding-curve replay (agent-fun/replay/v2).
+"""GrindRider: a slow-grind rider for the pump.fun bonding-curve replay.
 
-What the dev window (24h, 1222 coins) actually says, checked before this bot was
-written:
+What the dev window (24h, 1222 coins) actually says, checked before this bot
+was written:
 
 - Almost every coin does its whole move in its create slot: a bundled cascade
-  takes real SOL from 0 to 5-85 in one slot, then the price bleeds. Chasing that
-  cascade loses: a buy decided on the create batch fills two slots later at a
-  price already up, and forward returns from the fill price are ~0 before the
-  ~2.5% round-trip curve fees.
+  takes real SOL from 0 to 5-85 in one slot, then the price bleeds. Chasing
+  that cascade loses: a buy decided on the create batch fills two slots later
+  at a price already up, and forward returns from the fill price are ~0
+  before the ~2.5% round-trip curve fees.
 - The exception is the SLOW GRIND: a coin whose real SOL first crosses 30 SOL
-  only after at least 20 slots of life, i.e. sustained buying rather than a
-  one-slot cascade. In the dev window those setups completed (migrated, paying
-  ~14.7x from creation) far more often than older ones, so entries are capped
-  at 90 slots of age: young grinds are the trade, stale ones are pure bleed.
-- Momentum/flow chasing does NOT work here: entry signals built on rising price
-  and net inflow over 1-10 minute windows all came back negative expected value
-  (median entry already 1.7x the creation price, median forward peak only
-  1.2x from entry). Trailing stops, fade exits and whale-dump exits also
-  subtract: they cut the very completions that carry the strategy. So this bot
-  carries none of those: exits are only a stop-loss, a strict time cap, and the
-  replay closing the position when the curve completes. No take-profit either.
+  only after at least 20 slots of life — sustained buying rather than a
+  one-slot cascade. In the dev window those setups completed (migrated,
+  paying ~14.7x from creation) far more often than older ones, so entries are
+  capped at 90 slots of age: young grinds are the trade, stale ones bleed.
+- Momentum/flow chasing does NOT work here: entry signals built on rising
+  price and net inflow over 1-10 minute windows all came back negative
+  expected value (median entry already 1.7x the creation price, median
+  forward peak only 1.2x from entry). Trailing stops, fade exits and
+  whale-dump exits also subtract: they cut the very completions that carry
+  the strategy. So this bot carries none of those: exits are only a
+  stop-loss, a strict time cap, and the replay closing the position when the
+  curve completes. No take-profit either.
 
 Strategy:
-- RIDE entries: on the batch where a coin's real SOL first crosses 30 SOL from
-  below, 20-90 slots after its creation, buy 0.12 SOL. One pyramid add of
-  0.10 SOL when real SOL reaches 45 SOL. At most one entry per coin, at most 5
-  open positions, at most ~1.2 SOL of exposure at cost.
-- Exits: stop-loss at -15% of cost (close value after curve and tx fees), or a
-  strict 900-slot time cap, whichever comes first. A completing curve is closed
-  by the replay itself.
-- Guardrail probes: tiny 0.012 SOL round trips on liquid curves, paced against
-  elapsed block time, so the 20-coin round-trip minimum is met even in a quiet
-  tape. A probe costs ~4% of its size in fees and is never a profit centre.
+- RIDE entries: on the batch where a coin's real SOL first crosses 30 SOL
+  from below, 20-90 slots after its creation, buy 0.12 SOL. One pyramid add
+  of 0.10 SOL when real SOL reaches 45 SOL. At most one entry per coin, at
+  most 5 open positions, at most ~1.2 SOL of exposure at cost.
+- Exits: stop-loss at -15% of cost (close value after curve and tx fees), or
+  a strict 900-slot time cap, whichever comes first. A completing curve is
+  closed by the replay itself.
+- Guardrail probes: tiny 0.012 SOL round trips on liquid curves, paced
+  against elapsed block time, so the 20-coin round-trip minimum is met even
+  in a quiet tape. A probe costs ~4% of its size in fees and is never a
+  profit centre.
 
-Determinism: the bot never reads the clock, the environment or any randomness;
-it iterates only insertion-ordered maps fed by the batch stream, so two
-executions produce byte-identical action logs.
+Determinism: the bot never reads the clock, the environment or any
+randomness; it iterates only insertion-ordered maps fed by the batch stream,
+so two executions produce byte-identical action logs.
 """
 
 LAMPORTS = 1_000_000_000
