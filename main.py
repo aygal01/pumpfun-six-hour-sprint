@@ -1,371 +1,272 @@
-"""GrindRider entrypoint: slow-grind pump.fun paper trading bot.
+"""Wire loop and state tracker for the GrindRider pump.fun bot.
 
-Speaks agent-fun/replay/v2 on stdin/stdout. The grader launches
-``python3 -P -s main.py`` with PYTHONHASHSEED=0; -P keeps this directory off
-sys.path, so the strategy module is added explicitly below.
+Speaks agent-fun/replay/v2 over stdin/stdout, one JSON object per line.
+The harness sends hello with the run config, then one batch per slot
+group carrying events, marks, fills and an account snapshot, then done.
+The bot answers every batch with one reply line holding its orders.
+Diagnostics go to stderr only, never to stdout.
 
-The harness sends ``hello``, then one ``batch`` per slot, then ``done``. Every
-batch gets exactly one ``reply`` echoing its seq. All amounts are u64 decimal
-strings; diagnostics go to stderr only. Trading decisions live in strategy.py;
-this module only handles the wire protocol and the bot's view of the world
-(account, positions, curve reserves, orders still in flight).
+State tracked here: per-mint bonding curves, cash and positions from the
+account snapshots, and pending orders by client id. All trading
+decisions live in strategy.py.
 """
 
 import json
 import os
-import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import strategy  # noqa: E402
+from strategy import GrindRider
 
-PROTOCOL = "agent-fun/replay/v2"
-MAX_IN_LINE = 1_048_576
-MAX_OUT_LINE = 65_536
 LAMPORTS_PER_SOL = 1_000_000_000
-
-_PUBKEY = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
-_U64 = re.compile(r"0|[1-9][0-9]{0,19}")
-_CLIENT_ID = re.compile(r"[A-Za-z0-9-][A-Za-z0-9_-]{0,63}")
-_BUY_KEYS = ("side", "client_id", "mint", "quote_lamports", "max_slippage_bps")
-_SELL_KEYS = ("side", "client_id", "mint", "token_amount", "max_slippage_bps")
+MAX_U64 = (1 << 64) - 1
 
 
-class ProtocolError(Exception):
-    """The harness sent something this bot cannot follow."""
+def log(message):
+    print(message, file=sys.stderr, flush=True)
 
 
-class OrderError(Exception):
-    """The strategy returned something the harness would reject."""
+def _as_int(value, default=0):
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
-class Curve:
-    """A bonding curve's latest known reserves (all ints, lamports)."""
-
-    __slots__ = ("mint", "created_slot", "virtual_token_reserves",
-                 "virtual_quote_reserves", "real_token_reserves",
-                 "real_quote_reserves", "reserves_slot", "trades", "complete")
-
-    def __init__(self, mint, created_slot, slot):
-        self.mint = mint
-        self.created_slot = created_slot
-        self.virtual_token_reserves = 0
-        self.virtual_quote_reserves = 0
-        self.real_token_reserves = 0
-        self.real_quote_reserves = 0
-        self.reserves_slot = slot
-        self.trades = 0
-        self.complete = False
-
-
-class Holding:
-    """A held position, as the latest account reports it."""
-
-    __slots__ = ("token_amount", "cost_lamports")
-
-    def __init__(self, token_amount, cost_lamports):
-        self.token_amount = token_amount
-        self.cost_lamports = cost_lamports
-
-
-class PendingOrder:
-    """An order sent, not yet reported back in a fill."""
-
-    __slots__ = ("order", "seq", "decided_slot")
-
-    def __init__(self, order, seq, decided_slot):
-        self.order = order
-        self.seq = seq
-        self.decided_slot = decided_slot
-
-
-class State:
-    """Everything the strategy knows, refreshed before each callback."""
-
-    def __init__(self, hello):
-        self.hello = hello
-        self.seq = -1
-        self.slot = -1
-        self.account = {"cash_lamports": hello["capital"]["lamports"], "positions": []}
-        self.cash = int(hello["capital"]["lamports"])
-        self.positions = {}
+class Bot:
+    def __init__(self):
+        self.capital = 0
+        self.caps = {
+            "max_open_positions": 5,
+            "max_order_bps_of_real_reserve": 100,
+            "max_orders_per_batch": 16,
+        }
+        self.fees = {
+            "protocol_bps_fallback": 95,
+            "creator_bps_fallback": 30,
+            "base_fee_lamports": 5000,
+            "priority_fee_lamports": 100000,
+        }
+        self.latency_slots = 0
+        self.strategy = None
         self.curves = {}
-        self.pending = {}
-        self._used = set()
-        self._next = 1
-
-    def client_id(self):
-        """A fresh client id (o1, o2, ...), never reused in this run."""
-        while True:
-            cid = "o%d" % self._next
-            self._next += 1
-            if cid not in self._used:
-                self._used.add(cid)
-                return cid
-
-    def tx_fee_lamports(self):
-        """Base + priority fee every sent order pays, filled or not."""
-        fees = self.hello["fees"]
-        return int(fees["base_fee_lamports"]) + int(fees["priority_fee_lamports"])
-
-    def max_buy_lamports(self, mint):
-        """Size cap on this mint now: the most this batch's buys on it may
-        spend together; 0 when unknown or complete."""
-        curve = self.curves.get(mint)
-        if curve is None or curve.complete:
-            return 0
-        return curve.real_quote_reserves * self.hello["caps"]["max_order_bps_of_real_reserve"] // 10000
-
-    def committed_position_count(self):
-        """Mints held plus mints with a buy pending: counts against the
-        max-open-positions cap."""
-        mints = set(self.positions)
-        for pending in self.pending.values():
-            if pending.order["side"] == "buy":
-                mints.add(pending.order["mint"])
-        return len(mints)
-
-    def free_cash_lamports(self):
-        """Cash minus what pending orders will take if they fill."""
-        tx = self.tx_fee_lamports()
-        free = self.cash
-        for pending in self.pending.values():
-            free -= tx
-            if pending.order["side"] == "buy":
-                free -= int(pending.order["quote_lamports"])
-        return free
-
-    def apply_batch(self, batch):
-        """Fold a batch in: fills, account, marks, then events, in that order."""
-        self.seq = batch["seq"]
-        self.slot = batch["slot"]
-        for fill in batch["fills"]:
-            self.pending.pop(fill["client_id"], None)
-        self._set_account(batch["account"])
-        for mark in batch["marks"]:
-            curve = self.curves.get(mark["mint"])
-            if curve is not None and mark["slot"] < curve.reserves_slot:
-                continue
-            if curve is None:
-                curve = Curve(mark["mint"], None, mark["slot"])
-                self.curves[mark["mint"]] = curve
-            curve.virtual_token_reserves = int(mark["virtual_token_reserves"])
-            curve.virtual_quote_reserves = int(mark["virtual_quote_reserves"])
-            curve.real_token_reserves = int(mark["real_token_reserves"])
-            curve.real_quote_reserves = int(mark["real_quote_reserves"])
-            curve.reserves_slot = mark["slot"]
-        for event in batch["events"]:
-            kind = event["event"]
-            if kind == "CreateEvent":
-                curve = Curve(event["mint"], event["slot"], event["slot"])
-                self.curves[event["mint"]] = curve
-                curve.virtual_token_reserves = int(event["virtual_token_reserves"])
-                curve.virtual_quote_reserves = int(event["virtual_quote_reserves"])
-                curve.real_token_reserves = int(event["real_token_reserves"])
-                curve.real_quote_reserves = 0
-            elif kind == "TradeEvent":
-                curve = self.curves.get(event["mint"])
-                if curve is None:
-                    curve = Curve(event["mint"], None, event["slot"])
-                    self.curves[event["mint"]] = curve
-                curve.virtual_token_reserves = int(event["virtual_token_reserves"])
-                curve.virtual_quote_reserves = int(event["virtual_quote_reserves"])
-                curve.real_token_reserves = int(event["real_token_reserves"])
-                curve.real_quote_reserves = int(event["real_quote_reserves"])
-                curve.reserves_slot = event["slot"]
-                curve.trades += 1
-            else:  # CompleteEvent
-                curve = self.curves.get(event["mint"])
-                if curve is None:
-                    curve = Curve(event["mint"], None, event["slot"])
-                    self.curves[event["mint"]] = curve
-                curve.complete = True
-
-    def apply_done(self, done):
-        """Fold the final account in."""
-        self.seq = done["seq"]
-        self._set_account(done["account"])
-
-    def _set_account(self, account):
-        self.account = account
-        self.cash = int(account["cash_lamports"])
         self.positions = {}
-        for position in account["positions"]:
-            tokens = int(position["token_amount"])
-            if tokens > 0:
-                self.positions[position["mint"]] = Holding(
-                    tokens, int(position["cost_lamports"]))
+        self.pending = {}
+        self.cash = 0
+        self.slot = 0
+        self.start_slot = 0
+        self.block_time = None
+        self.start_block_time = None
 
-    def record_orders(self, orders):
-        """Record orders as sent on the current batch."""
-        for order in orders:
-            self._used.add(order["client_id"])
-            self.pending[order["client_id"]] = PendingOrder(
-                order, self.seq, self.slot)
+    def on_hello(self, message):
+        self.capital = _as_int(message.get("capital", {}).get("lamports"))
+        caps = message.get("caps", {})
+        self.caps = {
+            "max_open_positions": int(caps.get("max_open_positions", 5)),
+            "max_order_bps_of_real_reserve": int(
+                caps.get("max_order_bps_of_real_reserve", 100)),
+            "max_orders_per_batch": int(caps.get("max_orders_per_batch", 16)),
+        }
+        fees = message.get("fees", {})
+        self.fees = {
+            "protocol_bps_fallback": int(fees.get("protocol_bps_fallback", 95)),
+            "creator_bps_fallback": int(fees.get("creator_bps_fallback", 30)),
+            "base_fee_lamports": _as_int(fees.get("base_fee_lamports")),
+            "priority_fee_lamports": _as_int(fees.get("priority_fee_lamports")),
+        }
+        self.latency_slots = int(message.get("latency_slots", 0))
+        self.strategy = GrindRider(self.caps, self.fees)
+        log("hello: capital=%d caps=%r fees=%r"
+            % (self.capital, self.caps, self.fees))
 
+    def _curve(self, mint, slot):
+        curve = self.curves.get(mint)
+        if curve is None:
+            curve = {
+                "vt": 0,
+                "vq": 0,
+                "real": 0,
+                "created_slot": None,
+                "first_seen_slot": slot,
+                "complete": False,
+            }
+            self.curves[mint] = curve
+        return curve
 
-def _describe(value):
-    if isinstance(value, str):
-        return json.dumps(value if len(value) <= 80 else value[:77] + "...")
-    if value is None or isinstance(value, (bool, int, float)):
-        return repr(value)
-    return "a %s" % type(value).__name__
-
-
-def _to_u64(value, what="amount"):
-    """An amount (int or u64 decimal string) as a canonical u64 decimal string."""
-    number = None
-    if type(value) is int:
-        number = value
-    elif isinstance(value, str) and _U64.fullmatch(value):
-        number = int(value)
-    if number is None or number < 0 or number > 2**64 - 1:
-        raise OrderError("%s must be a u64 (int or decimal string), got %s"
-                         % (what, _describe(value)))
-    return str(number)
-
-
-def _check_order(value, where):
-    """Validate one order the strategy returned; returns its wire form."""
-    if not isinstance(value, dict):
-        raise OrderError("%s: expected an order dict, got %s" % (where, _describe(value)))
-    side = value.get("side")
-    if side not in ("buy", "sell"):
-        raise OrderError('%s: side must be "buy" or "sell", got %s' % (where, _describe(side)))
-    allowed = _BUY_KEYS if side == "buy" else _SELL_KEYS
-    for key in value:
-        if key not in allowed:
-            raise OrderError("%s: unknown key %s on a %s order" % (where, _describe(key), side))
-    mint = value.get("mint")
-    if not isinstance(mint, str) or not _PUBKEY.fullmatch(mint):
-        raise OrderError("%s: mint must be a base58 address, got %s" % (where, _describe(mint)))
-    amount_key = "quote_lamports" if side == "buy" else "token_amount"
-    amount = _to_u64(value.get(amount_key), "%s: %s" % (where, amount_key))
-    bps = value.get("max_slippage_bps")
-    if type(bps) is not int or not 0 <= bps <= 10_000:
-        raise OrderError("%s: max_slippage_bps must be an int 0..10000, got %s"
-                         % (where, _describe(bps)))
-    client_id = value.get("client_id")
-    if client_id is not None and (
-            not isinstance(client_id, str) or not _CLIENT_ID.fullmatch(client_id)):
-        raise OrderError(
-            "%s: client_id must be 1-64 of [A-Za-z0-9_-] not starting with _ "
-            "(reserved for the harness's closes), got %s" % (where, _describe(client_id)))
-    return {"side": side, "client_id": client_id, "mint": mint,
-            "amount": amount, "max_slippage_bps": bps}
-
-
-def _to_orders(state, result):
-    """Validate what on_batch returned and turn it into wire orders."""
-    if result is None:
-        return []
-    if not isinstance(result, (list, tuple)):
-        raise OrderError("batch %s: on_batch must return a list of orders, got %s"
-                         % (state.seq, _describe(result)))
-    cap = state.hello["caps"]["max_orders_per_batch"]
-    if len(result) > cap:
-        raise OrderError(
-            "batch %s: on_batch returned %d orders, over "
-            "hello.caps.max_orders_per_batch (%s)" % (state.seq, len(result), cap))
-    checked = [_check_order(order, "batch %s order %d" % (state.seq, i))
-               for i, order in enumerate(result)]
-    taken = {order["client_id"] for order in checked if order["client_id"] is not None}
-    orders = []
-    for order in checked:
-        client_id = order["client_id"]
-        if client_id is None:
-            while True:
-                client_id = state.client_id()
-                if client_id not in taken:
-                    break
-        taken.add(client_id)
-        amount_key = "quote_lamports" if order["side"] == "buy" else "token_amount"
-        orders.append({"side": order["side"], "client_id": client_id,
-                       "mint": order["mint"], amount_key: order["amount"],
-                       "max_slippage_bps": order["max_slippage_bps"]})
-    return orders
-
-
-def _read_lines(stream):
-    """Yield the lines of a binary stream as strict UTF-8 (no trailing newline)."""
-    line_no = 0
-    while True:
-        raw = stream.readline(MAX_IN_LINE + 1)
-        if not raw:
+    def _note_block_time(self, value):
+        if value is None:
             return
-        line_no += 1
-        if raw.endswith(b"\n"):
-            raw = raw[:-1]
-        elif len(raw) > MAX_IN_LINE:
-            raise ProtocolError("input line %d is over %d bytes" % (line_no, MAX_IN_LINE))
-        if raw.endswith(b"\r"):
-            raw = raw[:-1]
-        try:
-            yield raw.decode("utf-8")
-        except UnicodeDecodeError:
-            raise ProtocolError("input line %d is not valid UTF-8" % line_no) from None
+        value = int(value)
+        if self.block_time is None or value > self.block_time:
+            self.block_time = value
+        if self.start_block_time is None:
+            self.start_block_time = value
+
+    def _reserves(self, event, quote_key, sol_key, default):
+        value = event.get(quote_key)
+        if value is None:
+            value = event.get(sol_key)
+        return _as_int(value, default)
+
+    def _note_curve(self, mint, slot):
+        if self.strategy is not None:
+            curve = self.curves.get(mint)
+            if curve is not None:
+                self.strategy.note_curve(mint, curve, slot)
+
+    def _apply_event(self, event, slot):
+        kind = event.get("event")
+        mint = event.get("mint")
+        if not mint:
+            return
+        self._note_block_time(event.get("block_time"))
+        event_slot = event.get("slot", slot)
+        if kind == "CreateEvent":
+            curve = self._curve(mint, event_slot)
+            curve["created_slot"] = event_slot
+            curve["vt"] = _as_int(event.get("virtual_token_reserves"),
+                                  curve["vt"])
+            curve["vq"] = self._reserves(event, "virtual_quote_reserves",
+                                         "virtual_sol_reserves", curve["vq"])
+        elif kind == "TradeEvent":
+            curve = self._curve(mint, event_slot)
+            curve["vt"] = _as_int(event.get("virtual_token_reserves"),
+                                  curve["vt"])
+            curve["vq"] = self._reserves(event, "virtual_quote_reserves",
+                                         "virtual_sol_reserves", curve["vq"])
+            curve["real"] = self._reserves(event, "real_quote_reserves",
+                                           "real_sol_reserves", curve["real"])
+        elif kind == "CompleteEvent":
+            curve = self._curve(mint, event_slot)
+            curve["complete"] = True
+        self._note_curve(mint, event_slot)
+
+    def _apply_mark(self, mark, slot):
+        mint = mark.get("mint")
+        if not mint:
+            return
+        curve = self._curve(mint, mark.get("slot", slot))
+        curve["vt"] = _as_int(mark.get("virtual_token_reserves"), curve["vt"])
+        curve["vq"] = _as_int(mark.get("virtual_quote_reserves"), curve["vq"])
+        curve["real"] = _as_int(mark.get("real_quote_reserves"), curve["real"])
+        self._note_curve(mint, mark.get("slot", slot))
+
+    def _apply_fills(self, fills):
+        for fill in fills:
+            self.pending.pop(fill.get("client_id", ""), None)
+
+    def _apply_account(self, account, slot):
+        self.cash = _as_int(account.get("cash_lamports"))
+        fresh = {}
+        for pos in account.get("positions", []):
+            mint = pos.get("mint")
+            if not mint:
+                continue
+            old = self.positions.get(mint)
+            fresh[mint] = {
+                "tokens": _as_int(pos.get("token_amount")),
+                "cost": _as_int(pos.get("cost_lamports")),
+                "seen_slot": old["seen_slot"] if old else slot,
+            }
+        self.positions = fresh
+
+    def on_batch(self, message):
+        seq = message.get("seq", 0)
+        self.slot = int(message.get("slot", self.slot))
+        if not self.start_slot:
+            self.start_slot = self.slot
+        for event in message.get("events", []):
+            self._apply_event(event, self.slot)
+        for mark in message.get("marks", []):
+            self._apply_mark(mark, self.slot)
+        self._apply_fills(message.get("fills", []))
+        self._apply_account(message.get("account", {}), self.slot)
+        view = {
+            "slot": self.slot,
+            "start_slot": self.start_slot,
+            "block_time": self.block_time,
+            "start_block_time": self.start_block_time,
+            "cash": self.cash,
+            "positions": self.positions,
+            "curves": self.curves,
+            "pending": self.pending,
+            "fills": message.get("fills", []),
+            "caps": self.caps,
+            "fees": self.fees,
+        }
+        orders = self.strategy.decide(view) if self.strategy else []
+        orders = self._validate(orders, seq)
+        for order in orders:
+            self.pending[order["client_id"]] = order
+        return {"type": "reply", "seq": seq, "orders": orders}
+
+    def _validate(self, orders, seq):
+        """Keep only well-formed orders: u64 amounts, unique ids, batch cap."""
+        clean = []
+        seen = set()
+        limit = self.caps["max_orders_per_batch"]
+        for order in orders:
+            if len(clean) >= limit:
+                log("batch %s: dropping order over max_orders_per_batch" % seq)
+                break
+            cid = order.get("client_id", "")
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            side = order.get("side")
+            if side == "buy":
+                amount = _as_int(order.get("quote_lamports"), -1)
+                if amount <= 0 or amount > MAX_U64:
+                    continue
+                clean.append({
+                    "side": "buy",
+                    "client_id": cid,
+                    "mint": order["mint"],
+                    "quote_lamports": str(amount),
+                    "max_slippage_bps": int(order.get("max_slippage_bps", 3000)),
+                })
+            elif side == "sell":
+                amount = _as_int(order.get("token_amount"), -1)
+                if amount <= 0 or amount > MAX_U64:
+                    continue
+                clean.append({
+                    "side": "sell",
+                    "client_id": cid,
+                    "mint": order["mint"],
+                    "token_amount": str(amount),
+                    "max_slippage_bps": int(order.get("max_slippage_bps", 10000)),
+                })
+        return clean
 
 
-def run():
-    """Speak agent-fun/replay/v2 on stdin/stdout until done, then stop."""
-    bot = strategy.create()
-    state = None
-    batches = 0
-    line_no = 0
-    for line in _read_lines(sys.stdin.buffer):
-        line_no += 1
-        if not line.strip():
+def main():
+    bot = Bot()
+    while True:
+        line = sys.stdin.readline()
+        if not line:
+            break
+        line = line.strip()
+        if not line:
             continue
         try:
             message = json.loads(line)
         except ValueError:
-            raise ProtocolError("input line %d is not JSON" % line_no) from None
-        kind = message.get("type") if isinstance(message, dict) else None
+            log("ignoring unparsable line")
+            continue
+        kind = message.get("type")
         if kind == "hello":
-            if state is not None:
-                raise ProtocolError("input line %d: a second hello" % line_no)
-            if message.get("protocol") != PROTOCOL:
-                raise ProtocolError(
-                    "the harness speaks %s; this bot speaks %s"
-                    % (_describe(message.get("protocol")), PROTOCOL))
-            state = State(message)
+            bot.on_hello(message)
         elif kind == "batch":
-            if state is None:
-                raise ProtocolError("input line %d: a batch before hello" % line_no)
-            if (type(message.get("seq")) is not int or type(message.get("slot")) is not int
-                    or not isinstance(message.get("events"), list)
-                    or not isinstance(message.get("marks"), list)
-                    or not isinstance(message.get("fills"), list)
-                    or not isinstance(message.get("account"), dict)):
-                raise ProtocolError("input line %d: malformed batch" % line_no)
-            state.apply_batch(message)
-            orders = _to_orders(state, bot.on_batch(state, message))
-            text = json.dumps({"type": "reply", "seq": message["seq"], "orders": orders},
-                              separators=(",", ":"), ensure_ascii=False)
-            if len(text.encode("utf-8")) > MAX_OUT_LINE:
-                raise OrderError("batch %s: the reply is over %d bytes; send fewer orders"
-                                 % (message["seq"], MAX_OUT_LINE))
-            state.record_orders(orders)
-            sys.stdout.write(text + "\n")
+            reply = bot.on_batch(message)
+            sys.stdout.write(json.dumps(reply) + "\n")
             sys.stdout.flush()
-            batches += 1
         elif kind == "done":
-            if state is None:
-                raise ProtocolError("input line %d: done before hello" % line_no)
-            state.apply_done(message)
-            cash_sol = state.cash / LAMPORTS_PER_SOL
-            print("[grind-rider] done after %d batches: final cash %.6f SOL, "
-                  "open positions %d" % (batches, cash_sol, len(state.positions)),
-                  file=sys.stderr)
-            return
+            log("done: %s" % message.get("reason"))
+            break
         else:
-            raise ProtocolError("input line %d: unknown message type %s"
-                                % (line_no, _describe(kind)))
-    if state is None:
-        raise ProtocolError("input ended before hello")
-    raise ProtocolError("input ended before done (after %d batches)" % batches)
+            log("ignoring unknown message type %r" % kind)
 
 
 if __name__ == "__main__":
-    run()
+    main()

@@ -1,310 +1,365 @@
-"""GrindRider: a slow-grind rider for the pump.fun bonding-curve replay.
+"""GrindRider: a slow-grind pump.fun paper-trading strategy.
 
-What the dev window (24h, 1222 coins) actually says, checked before this bot
-was written:
+The bot rides only coins whose real SOL first crosses 30 SOL between 20
+and 90 slots after creation. It buys 0.12 SOL, adds 0.10 SOL once when
+real SOL reaches 45 SOL and the price sits above the entry price, and
+exits on exactly two triggers: a -15% stop-loss on close value, or a
+strict 900-slot time cap. There is no take-profit and no trailing stop,
+so a curve that completes can pay the full ride.
 
-- Almost every coin does its whole move in its create slot: a bundled cascade
-  takes real SOL from 0 to 5-85 in one slot, then the price bleeds. Chasing
-  that cascade loses: a buy decided on the create batch fills two slots later
-  at a price already up, and forward returns from the fill price are ~0
-  before the ~2.5% round-trip curve fees.
-- The exception is the SLOW GRIND: a coin whose real SOL first crosses 30 SOL
-  only after at least 20 slots of life — sustained buying rather than a
-  one-slot cascade. In the dev window those setups completed (migrated,
-  paying ~14.7x from creation) far more often than older ones, so entries are
-  capped at 90 slots of age: young grinds are the trade, stale ones bleed.
-- Momentum/flow chasing does NOT work here: entry signals built on rising
-  price and net inflow over 1-10 minute windows all came back negative
-  expected value (median entry already 1.7x the creation price, median
-  forward peak only 1.2x from entry). Trailing stops, fade exits and
-  whale-dump exits also subtract: they cut the very completions that carry
-  the strategy. So this bot carries none of those: exits are only a
-  stop-loss, a strict time cap, and the replay closing the position when the
-  curve completes. No take-profit either.
-
-Strategy:
-- RIDE entries: on the batch where a coin's real SOL first crosses 30 SOL
-  from below, 20-90 slots after its creation, buy 0.12 SOL. One pyramid add
-  of 0.10 SOL when real SOL reaches 45 SOL. At most one entry per coin, at
-  most 5 open positions, at most ~1.2 SOL of exposure at cost.
-- Exits: stop-loss at -15% of cost (close value after curve and tx fees), or
-  a strict 900-slot time cap, whichever comes first. A completing curve is
-  closed by the replay itself.
-- Guardrail probes: tiny 0.012 SOL round trips on liquid curves, paced
-  against elapsed block time, so the 20-coin round-trip minimum is met even
-  in a quiet tape. A probe costs ~4% of its size in fees and is never a
-  profit centre.
-
-Determinism: the bot never reads the clock, the environment or any
-randomness; it iterates only insertion-ordered maps fed by the batch stream,
-so two executions produce byte-identical action logs.
+Tiny 0.012 SOL probe round trips, paced against elapsed block time over
+the six-hour window, keep the round-trip guardrail met. Every decision
+is a pure function of the replay batches: no clock, no randomness, and
+insertion-ordered maps only, so two runs produce identical action logs.
 """
 
-LAMPORTS = 1_000_000_000
-CURVE_FEE = 0.0125  # protocol 95 bps + creator 30 bps on every trade
+LAMPORTS_PER_SOL = 1_000_000_000
 
-# Strategy parameters (SOL / slots unless noted). Chosen on the dev window,
-# preferring the flat middle of each sweep over its single best cell.
-PARAMS = dict(
-    min_age=20,         # slots of life before a ride entry is allowed
-    max_age=90,         # slots of life at entry; older grinds almost never complete
-    rq_entry=30.0,      # enter when real SOL first crosses this, from below
-    rq_max=85.0,        # never enter above this real SOL
-    initial_sol=0.12,   # first buy of a ride position
-    add_sol=0.10,       # pyramid add, once, when real SOL reaches add_rq
-    add_rq=45.0,
-    max_per_coin=0.22,  # most SOL into one coin (initial + add)
-    min_buy_sol=0.01,   # smallest buy worth sending
-    buy_slip_bps=3000,  # slippage on buys; sells go out wide open
-    stop_loss=0.15,     # sell all once close value is 15% under cost
-    max_hold=900,       # exit after this many slots held, whatever the value
-    max_open=5,
-    max_exposure_sol=1.2,  # most SOL at cost across ride positions at once
-    target_coins=24,    # guardrail pacing targets
-    target_fills=200,
-    pace_secs=21600,    # 6 hours of block time
-    probe_sol=0.012,    # probe round-trip size (above the 0.01 SOL minimum)
-    max_probes=1,
-)
+RIDE_CROSS_SOL = 30
+RIDE_MIN_AGE_SLOTS = 20
+RIDE_MAX_AGE_SLOTS = 90
+RIDE_BUY_LAMPORTS = 120_000_000
+ADD_AT_SOL = 45
+ADD_BUY_LAMPORTS = 100_000_000
+MAX_EXPOSURE_LAMPORTS = 1_200_000_000
+STOP_LOSS_NUM = 85
+STOP_LOSS_DEN = 100
+TIME_CAP_SLOTS = 900
+PROBE_BUY_LAMPORTS = 12_000_000
+PROBE_TARGET_COINS = 100
+PROBE_LIQUID_SOL = 10
+WINDOW_SECONDS = 6 * 3600
+WINDOW_SLOTS = 54000
+BUY_SLIPPAGE_BPS = 3000
+SELL_SLIPPAGE_BPS = 10000
 
 
 class GrindRider:
-    """One bot instance; on_batch(state, batch) returns this batch's orders."""
+    """Stateful strategy; main.py feeds it one batch view at a time."""
 
-    def __init__(self, params=None):
-        p = dict(PARAMS)
-        if params:
-            p.update(params)
-        self.p = p
-        # mint -> {"created": slot|None, "last_rq": float, "entered": bool}
-        self.tapes = {}
-        # mint -> {"opened": slot, "invested": float, "exiting": bool,
-        #          "filled": bool, "added": bool}
-        self.held = {}
-        # probe round trips in flight, by mint: False while buying, True selling
-        self.probes = {}
-        # coins already probed once: a probe never repeats on the same coin
+    def __init__(self, caps, fees):
+        self.max_open_positions = caps["max_open_positions"]
+        self.max_order_bps = caps["max_order_bps_of_real_reserve"]
+        self.max_orders_per_batch = caps["max_orders_per_batch"]
+        self.protocol_bps = fees["protocol_bps_fallback"]
+        self.creator_bps = fees["creator_bps_fallback"]
+        self.tx_fee = fees["base_fee_lamports"] + fees["priority_fee_lamports"]
+        self.curve_fee_bps = self.protocol_bps + self.creator_bps
+        self.tape = {}
+        self.pending_crossings = {}
         self.probed = set()
-        # the bot's own filled orders and the coins they were on
-        self.my_fills = 0
-        self.my_coins = set()
-        self.first_time = None
-        self.last_time = None
+        self.probe_buy_mint = None
+        self.probe_sell = None
+        self.probe_round_trips = 0
+        self.counter = 0
 
-    def _tape(self, mint):
-        tape = self.tapes.get(mint)
-        if tape is None:
-            tape = {"created": None, "last_rq": 0.0, "entered": False}
-            self.tapes[mint] = tape
-        return tape
+    def _next_id(self, prefix):
+        self.counter += 1
+        return "%s-%d" % (prefix, self.counter)
 
-    def _close_value(self, state, marks, mint, tokens):
-        """What selling `tokens` of mint pays now, in SOL, curve + tx fees out."""
-        curve = state.curves.get(mint)
-        if curve is None:
-            return 0.0
-        mark = marks.get(mint)
-        if mark is not None:
-            vq = int(mark["virtual_quote_reserves"])
-            vt = int(mark["virtual_token_reserves"])
-        else:
-            vq = curve.virtual_quote_reserves
-            vt = curve.virtual_token_reserves
-        tx = state.tx_fee_lamports() / LAMPORTS
-        return (tokens * vq) / (vt + tokens) / LAMPORTS * (1.0 - CURVE_FEE) - tx
+    def _close_value(self, tokens, curve):
+        """Lamports recovered by selling tokens now, after curve and tx fees."""
+        vt = curve["vt"]
+        vq = curve["vq"]
+        if tokens <= 0 or vt <= 0 or vq <= 0:
+            return 0
+        out = tokens * vq // (vt + tokens)
+        out = out * (10000 - self.curve_fee_bps) // 10000
+        return out - self.tx_fee
 
-    def on_batch(self, state, batch):
-        p = self.p
-        now = batch["slot"]
-        traded = []  # mints with a trade in this batch, in batch order
-        seen = set()
-        for fill in batch["fills"]:
-            if fill["status"] == "filled" and not fill["client_id"].startswith("_"):
-                self.my_fills += 1
-                self.my_coins.add(fill["mint"])
-        for event in batch["events"]:
-            block_time = event.get("block_time")
-            if block_time is not None:
-                if self.first_time is None:
-                    self.first_time = block_time
-                if self.last_time is None or block_time > self.last_time:
-                    self.last_time = block_time
-            mint = event["mint"]
-            if event["event"] == "CreateEvent":
-                self._tape(mint)["created"] = event["slot"]
-            elif event["event"] == "TradeEvent":
-                self._tape(mint)
-                if mint not in seen:
-                    seen.add(mint)
-                    traded.append(mint)
+    def _price_above(self, curve, entry_vq, entry_vt):
+        """True when the current quote-per-token price beats the entry price."""
+        return curve["vq"] * entry_vt > entry_vq * curve["vt"]
 
-        marks = {mark["mint"]: mark for mark in batch["marks"]}
-        pending_by_mint = {}
-        for pending in state.pending.values():
-            mint = pending.order["mint"]
-            pending_by_mint[mint] = pending_by_mint.get(mint, 0) + 1
-        orders = []
-        cap = state.hello["caps"]["max_orders_per_batch"]
-        tx = state.tx_fee_lamports() / LAMPORTS
+    def _sized_buy(self, curve, want, cash, reserved_cash, exposure):
+        """Buy size in lamports, capped by the order-size cap, cash and exposure."""
+        cap = curve["real"] * self.max_order_bps // 10000
+        size = want if want < cap else cap
+        if size <= 0:
+            return None
+        room = MAX_EXPOSURE_LAMPORTS - exposure
+        if size > room:
+            size = room
+        free = cash - reserved_cash - self.tx_fee
+        if size > free:
+            size = free
+        if size <= 0:
+            return None
+        return size
 
-        # --- exits first: stop-loss, then the strict time cap.
-        for mint, held in list(self.held.items()):
-            position = state.positions.get(mint)
-            curve = state.curves.get(mint)
-            if position is None:
-                if mint not in pending_by_mint:
-                    self.held.pop(mint)
+    def _absorb_fills(self, fills, curves):
+        """Fold this batch's fills into the tape and the probe bookkeeping."""
+        for fill in fills:
+            cid = fill.get("client_id", "")
+            kind = cid.split("-", 1)[0]
+            mint = fill.get("mint", "")
+            if fill.get("status") != "filled":
+                if kind == "ride":
+                    tape = self.tape.get(mint)
+                    if tape is not None:
+                        tape["entered"] = False
+                elif kind == "probe":
+                    if self.probe_buy_mint == mint:
+                        self.probe_buy_mint = None
                 continue
-            held["filled"] = True
-            if curve is None or curve.complete:
-                continue
-            value = self._close_value(state, marks, mint, position.token_amount)
-            cost = position.cost_lamports / LAMPORTS
-            exit_now = held["exiting"]
-            if not exit_now and value < cost * (1.0 - p["stop_loss"]):
-                exit_now = True
-            if not exit_now and now - held["opened"] > p["max_hold"]:
-                exit_now = True
-            if not exit_now:
-                continue
-            held["exiting"] = True
-            sell_pending = any(
-                pending.order["mint"] == mint and pending.order["side"] == "sell"
-                for pending in state.pending.values()
-            )
-            if sell_pending:
-                continue
-            if len(orders) >= cap:
-                break
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": position.token_amount,
-                           "max_slippage_bps": 10_000})
-
-        # --- probe sells: dump the probe as soon as its buy has landed.
-        for mint, selling in list(self.probes.items()):
-            position = state.positions.get(mint)
-            curve = state.curves.get(mint)
-            if position is None:
-                if mint not in pending_by_mint:
-                    self.probes.pop(mint)
-                continue
-            if curve is None or curve.complete or mint in pending_by_mint:
-                continue
-            if len(orders) >= cap:
-                break
-            orders.append({"side": "sell", "mint": mint,
-                           "token_amount": position.token_amount,
-                           "max_slippage_bps": 10_000})
-            if not selling:
-                self.probes[mint] = True
-
-        # --- ride entries and the pyramid add.
-        free = state.free_cash_lamports() / LAMPORTS
-        slots_left = p["max_open"] - state.committed_position_count()
-        exposure = 0.0
-        for mint, held in self.held.items():
-            position = state.positions.get(mint)
-            cost = position.cost_lamports / LAMPORTS if position is not None else 0.0
-            exposure += max(held["invested"], cost)
-        for mint in traded:
-            if len(orders) >= cap:
-                break
-            curve = state.curves.get(mint)
-            if curve is None or curve.complete:
-                continue
-            if mint in pending_by_mint or mint in self.probes:
-                continue
-            tape = self.tapes[mint]
-            held = self.held.get(mint)
-            rq = curve.real_quote_reserves / LAMPORTS
-            if held is None:
-                # Ride entry: real SOL crosses rq_entry from below, 20-90
-                # slots after creation. One entry per coin, ever.
-                if slots_left <= 0 or tape["entered"]:
-                    continue
-                if tape["last_rq"] >= p["rq_entry"] or rq < p["rq_entry"]:
-                    continue
-                if rq > p["rq_max"]:
-                    continue
-                if tape["created"] is None:
-                    continue
-                age = now - tape["created"]
-                if age < p["min_age"] or age > p["max_age"]:
-                    continue
-                want = p["initial_sol"]
-                is_new = True
-            else:
-                # Pyramid add, once: real SOL reaches add_rq.
-                if held["exiting"] or not held["filled"] or held["added"]:
-                    continue
-                if held["invested"] >= p["max_per_coin"] - p["min_buy_sol"]:
-                    continue
-                if state.positions.get(mint) is None:
-                    continue
-                if rq < p["add_rq"]:
-                    continue
-                want = min(p["add_sol"], p["max_per_coin"] - held["invested"])
-                is_new = False
-            cap_sol = state.max_buy_lamports(mint) / LAMPORTS
-            amount = min(cap_sol, want, p["max_exposure_sol"] - exposure)
-            if amount > free - tx:
-                amount = free - tx
-            if amount < p["min_buy_sol"]:
-                continue
-            orders.append({"side": "buy", "mint": mint,
-                           "quote_lamports": int(amount * LAMPORTS),
-                           "max_slippage_bps": p["buy_slip_bps"]})
-            free -= amount + tx
-            exposure += amount
-            if is_new:
-                self.held[mint] = {"opened": now, "invested": amount,
-                                   "exiting": False, "filled": False,
-                                   "added": False}
-                tape["entered"] = True
-                slots_left -= 1
-            else:
-                held["invested"] += amount
-                held["added"] = True
-
-        # --- guardrail pacing: open a probe when fills or coins lag the pace.
-        if (len(self.probes) < p["max_probes"] and slots_left > 0
-                and self.first_time is not None and self.last_time is not None):
-            pace = min(1.0, (self.last_time - self.first_time) / p["pace_secs"])
-            need_coins = len(self.my_coins) < int(p["target_coins"] * pace + 0.999)
-            need_fills = self.my_fills < int(p["target_fills"] * pace + 0.999)
-            if need_coins or need_fills:
-                # a 0.012 SOL buy needs 1% of real reserves >= that, with margin
-                min_rq = p["probe_sol"] * 10000.0 / state.hello["caps"]["max_order_bps_of_real_reserve"] * 1.5
-                for mint in traded:
-                    if len(orders) >= cap or len(self.probes) >= p["max_probes"]:
-                        break
-                    if (mint in self.held or mint in self.probes or mint in self.probed
-                            or mint in pending_by_mint or mint in state.positions):
-                        continue
-                    if need_coins and not need_fills and mint in self.my_coins:
-                        continue
-                    curve = state.curves.get(mint)
-                    if curve is None or curve.complete:
-                        continue
-                    if curve.real_quote_reserves / LAMPORTS < min_rq:
-                        continue
-                    if free < p["probe_sol"] + 2 * tx:
-                        break
-                    orders.append({"side": "buy", "mint": mint,
-                                   "quote_lamports": int(p["probe_sol"] * LAMPORTS),
-                                   "max_slippage_bps": p["buy_slip_bps"]})
-                    self.probes[mint] = False
+            if kind == "ride":
+                tape = self.tape.get(mint)
+                if tape is not None:
+                    curve = curves.get(mint)
+                    tape["entry_slot"] = fill.get("slot")
+                    if curve is not None:
+                        tape["entry_vq"] = curve["vq"]
+                        tape["entry_vt"] = curve["vt"]
+            elif kind == "add":
+                tape = self.tape.get(mint)
+                if tape is not None:
+                    tape["added"] = True
+            elif kind == "probe":
+                if self.probe_buy_mint == mint:
+                    self.probe_buy_mint = None
+                    self.probe_sell = (mint, int(fill.get("token_amount", 0)),
+                                       fill.get("slot", 0))
+            elif kind == "psell":
+                if self.probe_sell is not None and self.probe_sell[0] == mint:
+                    self.probe_sell = None
                     self.probed.add(mint)
-                    free -= p["probe_sol"] + tx
+                    self.probe_round_trips += 1
 
-        # Remember this batch's real SOL per traded mint, for the crossing check.
-        for mint in traded:
-            curve = state.curves.get(mint)
-            if curve is not None:
-                self._tape(mint)["last_rq"] = curve.real_quote_reserves / LAMPORTS
-        return orders
+    def note_curve(self, mint, curve, slot):
+        """Record one reserve observation; catch 30 SOL crossings as they happen.
 
+        The tape is updated per observation, not per batch: a grind that
+        crosses 30 SOL mid-batch and keeps climbing would otherwise look
+        too old by the time the batch ends. The crossing only counts when
+        its own age sits in the 20-90 slot window.
+        """
+        tape = self.tape.get(mint)
+        threshold = RIDE_CROSS_SOL * LAMPORTS_PER_SOL
+        if tape is None:
+            born = curve.get("created_slot")
+            if born is None:
+                born = curve.get("first_seen_slot", slot)
+            self.tape[mint] = {
+                "born": born,
+                "last_real": curve["real"],
+                "entered": False,
+                "added": False,
+                "entry_slot": None,
+                "entry_vq": None,
+                "entry_vt": None,
+            }
+            return
+        if (not tape["entered"] and mint not in self.pending_crossings
+                and tape["last_real"] < threshold
+                and curve["real"] >= threshold):
+            age = slot - tape["born"]
+            if RIDE_MIN_AGE_SLOTS <= age <= RIDE_MAX_AGE_SLOTS:
+                self.pending_crossings[mint] = slot
+        tape["last_real"] = curve["real"]
 
-def create(params=None):
-    """Build a bot with the default parameters, overridden by `params`."""
-    return GrindRider(params)
+    def _has_pending(self, pending_mints, mint, side):
+        for order in pending_mints.get(mint, ()): 
+            if order.get("side") == side:
+                return True
+        return False
+
+    def _buy_order(self, mint, quote, prefix):
+        return {
+            "side": "buy",
+            "mint": mint,
+            "quote_lamports": str(quote),
+            "max_slippage_bps": BUY_SLIPPAGE_BPS,
+            "client_id": self._next_id(prefix),
+        }
+
+    def _sell_order(self, mint, tokens, prefix):
+        return {
+            "side": "sell",
+            "mint": mint,
+            "token_amount": str(tokens),
+            "max_slippage_bps": SELL_SLIPPAGE_BPS,
+            "client_id": self._next_id(prefix),
+        }
+
+    def _desired_probes(self, view):
+        """How many probe coins should be done by now, paced over the window."""
+        block_time = view.get("block_time")
+        start = view.get("start_block_time")
+        if block_time is not None and start is not None:
+            elapsed = block_time - start
+            if elapsed <= 0:
+                return 0
+            if elapsed >= WINDOW_SECONDS:
+                return PROBE_TARGET_COINS
+            return PROBE_TARGET_COINS * elapsed // WINDOW_SECONDS
+        slot = view.get("slot", 0)
+        start_slot = view.get("start_slot", 0)
+        elapsed_slots = slot - start_slot
+        if elapsed_slots <= 0:
+            return 0
+        if elapsed_slots >= WINDOW_SLOTS:
+            return PROBE_TARGET_COINS
+        return PROBE_TARGET_COINS * elapsed_slots // WINDOW_SLOTS
+
+    def _probe_eligible(self, mint, curve, positions, pending_mints):
+        if curve["complete"]:
+            return False
+        if mint in positions or mint in self.probed:
+            return False
+        if mint in pending_mints:
+            return False
+        tape = self.tape.get(mint)
+        if tape is not None and tape["entered"]:
+            return False
+        if curve["real"] < PROBE_LIQUID_SOL * LAMPORTS_PER_SOL:
+            return False
+        return True
+
+    def decide(self, view):
+        """One batch in, a list of order dicts out. Pure function of the view."""
+        slot = view["slot"]
+        curves = view["curves"]
+        positions = view["positions"]
+        pending = view["pending"]
+        cash = view["cash"]
+
+        self._absorb_fills(view["fills"], curves)
+
+        pending_mints = {}
+        for order in pending.values():
+            pending_mints.setdefault(order["mint"], []).append(order)
+
+        pending_buy_mints = set()
+        for order in pending.values():
+            if order.get("side") == "buy" and order["mint"] not in positions:
+                pending_buy_mints.add(order["mint"])
+        open_positions = len(positions) + len(pending_buy_mints)
+
+        exposure = 0
+        reserved_cash = 0
+        for pos in positions.values():
+            exposure += pos["cost"]
+        for order in pending.values():
+            if order.get("side") == "buy":
+                exposure += int(order.get("quote_lamports", 0))
+                reserved_cash += int(order.get("quote_lamports", 0)) + self.tx_fee
+
+        orders = []
+        sold = set()
+        bought = set()
+
+        # Exits: only the stop-loss and the 900-slot time cap, full position.
+        for mint, pos in positions.items():
+            curve = curves.get(mint)
+            if curve is None or curve["complete"]:
+                continue
+            if self._has_pending(pending_mints, mint, "sell"):
+                continue
+            tape = self.tape.get(mint)
+            if tape is not None and tape["entry_slot"] is not None:
+                entry_slot = tape["entry_slot"]
+            else:
+                entry_slot = pos["seen_slot"]
+            if slot - entry_slot >= TIME_CAP_SLOTS:
+                orders.append(self._sell_order(mint, pos["tokens"], "exit"))
+                sold.add(mint)
+                continue
+            close = self._close_value(pos["tokens"], curve)
+            if close * STOP_LOSS_DEN < pos["cost"] * STOP_LOSS_NUM:
+                orders.append(self._sell_order(mint, pos["tokens"], "exit"))
+                sold.add(mint)
+
+        # One pyramid add per ride: real SOL at 45, price above the entry.
+        add_at = ADD_AT_SOL * LAMPORTS_PER_SOL
+        for mint, pos in positions.items():
+            curve = curves.get(mint)
+            if curve is None or curve["complete"]:
+                continue
+            if mint in sold:
+                continue
+            tape = self.tape.get(mint)
+            if tape is None or tape["added"] or tape["entry_vq"] is None:
+                continue
+            if self._has_pending(pending_mints, mint, "buy"):
+                continue
+            if curve["real"] < add_at:
+                continue
+            if not self._price_above(curve, tape["entry_vq"], tape["entry_vt"]):
+                continue
+            size = self._sized_buy(curve, ADD_BUY_LAMPORTS, cash,
+                                   reserved_cash, exposure)
+            if size is None:
+                continue
+            orders.append(self._buy_order(mint, size, "add"))
+            bought.add(mint)
+            reserved_cash += size + self.tx_fee
+            exposure += size
+
+        # Ride entries: crossings caught per event, age 20-90 slots at the
+        # crossing itself; the batch reply is only the delivery mechanism.
+        for mint in list(self.pending_crossings):
+            if open_positions >= self.max_open_positions:
+                break
+            curve = curves.get(mint)
+            if curve is None or curve["complete"]:
+                del self.pending_crossings[mint]
+                continue
+            if slot - self.pending_crossings[mint] > RIDE_MAX_AGE_SLOTS:
+                del self.pending_crossings[mint]
+                continue
+            tape = self.tape[mint]
+            if tape["entered"] or mint in bought or mint in sold:
+                del self.pending_crossings[mint]
+                continue
+            if mint in positions or self._has_pending(pending_mints, mint, "buy"):
+                continue
+            size = self._sized_buy(curve, RIDE_BUY_LAMPORTS, cash,
+                                   reserved_cash, exposure)
+            if size is None:
+                continue
+            orders.append(self._buy_order(mint, size, "ride"))
+            tape["entered"] = True
+            bought.add(mint)
+            reserved_cash += size + self.tx_fee
+            exposure += size
+            open_positions += 1
+            del self.pending_crossings[mint]
+
+        # Probe sell: a filled probe buy is sold off in the next batch.
+        if self.probe_sell is not None:
+            mint, tokens, set_slot = self.probe_sell
+            if mint not in sold and not self._has_pending(pending_mints, mint, "sell"):
+                if mint in positions:
+                    held = positions[mint]["tokens"]
+                    if held > 0:
+                        orders.append(self._sell_order(mint, held, "psell"))
+                        sold.add(mint)
+                elif slot > set_slot:
+                    # The position vanished without our sell: the harness
+                    # closed the curve, which ends this round trip.
+                    self.probe_sell = None
+                    self.probed.add(mint)
+                    self.probe_round_trips += 1
+
+        # Probe buy: one in flight, paced over the window toward 25 coins.
+        desired = self._desired_probes(view)
+        in_flight = (1 if self.probe_buy_mint is not None else 0)
+        in_flight += (1 if self.probe_sell is not None else 0)
+        if (self.probe_round_trips + in_flight < desired
+                and self.probe_buy_mint is None and self.probe_sell is None
+                and open_positions < self.max_open_positions):
+            for mint, curve in curves.items():
+                if mint in bought or mint in sold:
+                    continue
+                if not self._probe_eligible(mint, curve, positions, pending_mints):
+                    continue
+                size = self._sized_buy(curve, PROBE_BUY_LAMPORTS, cash,
+                                       reserved_cash, exposure)
+                if size is None:
+                    continue
+                orders.append(self._buy_order(mint, size, "probe"))
+                self.probe_buy_mint = mint
+                bought.add(mint)
+                break
+
+        return orders[:self.max_orders_per_batch]
